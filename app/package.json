@@ -1,0 +1,7 @@
+{
+  "name": "zuopintai",
+  "productName": "Folio",
+  "version": "1.14.0",
+  "private": true,
+  "main": "main.cjs"
+}

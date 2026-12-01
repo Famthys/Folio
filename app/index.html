@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-UIiVg22PC4ABTdJ22WSTrliOLGvfsog+qnGKL+MGxbk='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' https:; connect-src 'self' blob: data:; worker-src 'self' blob:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'">
+  <title>Folio</title>
+  <link rel="stylesheet" href="./style.css">
+  <link rel="modulepreload" href="./board.mjs">
+  <link rel="modulepreload" href="./content.mjs">
+  <link rel="modulepreload" href="./ui.mjs">
+  <script type="importmap">{"imports":{"three":"./vendor/three/build/three.module.js","three/addons/":"./vendor/three/examples/jsm/"}}</script>
+</head>
+<body>
+  <div id="shell">
+    <header id="titlebar">
+      <div id="title-left"></div>
+      <div class="window-controls" id="window-controls"></div>
+    </header>
+    <main id="workspace" aria-label="作品工作区">
+      <div id="board-host"></div>
+      <div id="popups"></div>
+    </main>
+  </div>
+  <div id="toasts" aria-live="polite"></div>
+  <dialog id="dialog"></dialog>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

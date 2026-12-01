@@ -1,0 +1,11 @@
+/*
+!/.gitignore
+!/README.md
+!/使用说明.txt
+!/app/
+!/app/**
+!/native/
+!/native/**
+**/node_modules/
+**/__pycache__/
+**/.env
