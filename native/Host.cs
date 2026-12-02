@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,8 +18,8 @@ using Map = System.Collections.Generic.Dictionary<string,object>;
 
 [assembly: AssemblyTitle("Folio")]
 [assembly: AssemblyProduct("Folio")]
-[assembly: AssemblyVersion("1.14.0.0")]
-[assembly: AssemblyFileVersion("1.14.0.0")]
+[assembly: AssemblyVersion("1.22.0.0")]
+[assembly: AssemblyFileVersion("1.22.0.0")]
 
 internal static class Program
 {
@@ -58,8 +60,8 @@ internal sealed class StudioWindow : Form
     Task<Map> startupState;
     bool closeConfirmed, didLoad;
     bool? reportedMaximized;
-    Color frameTitle = Color.FromArgb(24,37,33);
-    Color frameLine = Color.FromArgb(53,71,62);
+    Color frameTitle = Color.FromArgb(37,43,40);
+    Color frameLine = Color.FromArgb(65,75,68);
 
     internal StudioWindow(string home, string runtime)
     {
@@ -71,7 +73,7 @@ internal sealed class StudioWindow : Form
         thumbnails = new Thumbnails(store,runtime);
         Text = "Folio";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        BackColor = Color.FromArgb(17,27,25);
+        BackColor = Color.FromArgb(32,37,35);
         FormBorderStyle = FormBorderStyle.None;
         MinimumSize = new Size(860,560);
         ClientSize = new Size(1460,910);
@@ -183,19 +185,19 @@ internal sealed class StudioWindow : Form
     {
         switch (theme) {
             case "paper":
-                BackColor = Color.FromArgb(238,241,244);
-                frameTitle = Color.FromArgb(248,249,251);
-                frameLine = Color.FromArgb(194,203,215);
+                BackColor = Color.FromArgb(234,232,226);
+                frameTitle = Color.FromArgb(238,236,231);
+                frameLine = Color.FromArgb(205,203,193);
                 break;
             case "blue":
-                BackColor = Color.FromArgb(17,26,38);
-                frameTitle = Color.FromArgb(25,38,54);
-                frameLine = Color.FromArgb(59,76,99);
+                BackColor = Color.FromArgb(34,39,47);
+                frameTitle = Color.FromArgb(40,46,55);
+                frameLine = Color.FromArgb(69,81,95);
                 break;
             default:
-                BackColor = Color.FromArgb(17,27,25);
-                frameTitle = Color.FromArgb(24,37,33);
-                frameLine = Color.FromArgb(53,71,62);
+                BackColor = Color.FromArgb(32,37,35);
+                frameTitle = Color.FromArgb(37,43,40);
+                frameLine = Color.FromArgb(65,75,68);
                 break;
         }
         Invalidate();
@@ -248,6 +250,7 @@ internal sealed class StudioWindow : Form
             case "workspace:reveal": Open(store.Folder(text(0))); return null;
             case "workspace:root": Open(store.Root); return null;
             case "workspace:versions": return await Task.Run(() => store.Versions(text(0)));
+            case "app:check-update": return await Task.Run(ReleaseUpdates.Check);
             case "workspace:version-save":
             case "workspace:version-restore":
                 await saveGate.WaitAsync();
@@ -298,6 +301,7 @@ internal sealed class StudioWindow : Form
                 string file = store.LocalAsset(text(0));
                 if (file != null && File.Exists(file)) Process.Start(new ProcessStartInfo("explorer.exe","/select," + Assets.Quote(file)) {UseShellExecute=true});
                 return null;
+            case "asset:edit": return EditFile(text(0));
             case "preview:blend": return await Task.Run(() => assets.Preview(text(0)));
             case "preview:image": return await Task.Run(() => thumbnails.Get(text(0)));
             case "action:web":
@@ -322,6 +326,52 @@ internal sealed class StudioWindow : Form
     }
 
     static void Open(string path) { Process.Start(new ProcessStartInfo(path) { UseShellExecute=true }); }
+
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    struct OpenWithInfo
+    {
+        internal string File;
+        internal string FileClass;
+        internal uint Flags;
+    }
+
+    [DllImport("shell32.dll", ExactSpelling=true, CharSet=CharSet.Unicode)]
+    static extern int SHOpenWithDialog(IntPtr owner, ref OpenWithInfo info);
+
+    bool EditFile(string url)
+    {
+        string file = store.LocalAsset(url);
+        if (file == null || !File.Exists(file)) throw new FileNotFoundException("源文件已移动或不存在。");
+        string extension = Path.GetExtension(file);
+        if (ExecutableAssetExtensions.Contains(extension)) throw new InvalidOperationException("此文件类型无法通过卡片打开编辑。");
+        var start = new ProcessStartInfo(file) { UseShellExecute=true, ErrorDialogParentHandle=Handle };
+        if (start.Verbs.Any(verb => verb.Equals("edit", StringComparison.OrdinalIgnoreCase))) {
+            start.Verb = "edit";
+            if (TryOpenAssociated(start)) return true;
+        }
+        start.Verb = "open";
+        if (TryOpenAssociated(start)) return true;
+        const uint ExecuteSelection = 4;
+        const int Cancelled = unchecked((int)0x800704C7);
+        var info = new OpenWithInfo { File=file, Flags=ExecuteSelection };
+        int result = SHOpenWithDialog(Handle, ref info);
+        if (result == Cancelled || result == 1) return false;
+        if (result < 0) Marshal.ThrowExceptionForHR(result);
+        return true;
+    }
+
+    static bool TryOpenAssociated(ProcessStartInfo start)
+    {
+        try { using (var process = Process.Start(start)) return true; }
+        catch (Win32Exception error) when (error.NativeErrorCode == 2 || error.NativeErrorCode == 3 ||
+            error.NativeErrorCode == 31 || error.NativeErrorCode == 1155) { return false; }
+    }
+
+    static readonly HashSet<string> ExecutableAssetExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        ".exe", ".com", ".bat", ".cmd", ".msi", ".msp", ".scr", ".cpl", ".ps1", ".psm1", ".vbs", ".vbe",
+        ".js", ".jse", ".wsf", ".wsh", ".hta", ".lnk", ".url", ".appref-ms", ".reg"
+    };
+
     static string CleanName(string name)
     {
         string value = String.Concat(name.Select(ch => Path.GetInvalidFileNameChars().Contains(ch) ? '-' : ch)).Trim().TrimEnd('.');

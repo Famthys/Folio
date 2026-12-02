@@ -123,9 +123,10 @@ export function modal(title, fields, actionLabel = '保存', detail = '') {
     el('div', { class: 'dialog-title' }, el('h2', {}, title), cancel),
     detail && el('p', { class: 'dialog-detail' }, detail),
     fields.map(field => {
-      const { name, label, value = '', type = 'text', required = true, placeholder, max = 180 } = field;
+      const { name, label, value = '', type = 'text', required = true, placeholder, max = 180, multiline } = field;
+      const attrs = { name, value, placeholder, maxlength: max, required: required ? '' : null, autocomplete: 'off' };
       return el('label', { class: 'field' }, el('span', {}, label),
-        el('input', { type, name, value, placeholder, maxlength: max, required: required ? '' : null, autocomplete: 'off' }));
+        multiline ? el('textarea', { ...attrs, rows: 4 }) : el('input', { ...attrs, type }));
     }),
     el('div', { class: 'dialog-actions' }, button('取消', null, () => closeDialog()),
       el('button', { type: 'submit', class: 'button primary' }, actionLabel)));
@@ -135,6 +136,6 @@ export function modal(title, fields, actionLabel = '保存', detail = '') {
   });
 }
 
-export const kindIcon = { image: 'image', model: 'model', text: 'note', chapter: 'note', design: 'image', mind: 'map', link: 'link', file: 'file', video: 'video', audio: 'audio', pdf: 'file', deck: 'deck' };
-export const kindLabel = { image: '图片', model: '3D 模型', text: '说明文本', chapter: '详细文本', design: '设计卡', mind: '思维导图', link: '链接', file: '附件', video: '视频', audio: '音频', pdf: 'PDF 文档', deck: '幻灯片' };
+export const kindIcon = { image: 'image', model: 'model', text: 'note', chapter: 'note', design: 'image', mind: 'map', link: 'link', file: 'file', video: 'video', audio: 'audio', pdf: 'file', deck: 'deck', workspace: 'folder' };
+export const kindLabel = { image: '图片', model: '3D 模型', text: '说明文本', chapter: '详细文本', design: '设计卡', mind: '思维导图', link: '链接', file: '附件', video: '视频', audio: '音频', pdf: 'PDF 文档', deck: '幻灯片', workspace: '子工作区' };
 export const uuid = () => crypto.randomUUID();

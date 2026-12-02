@@ -27,6 +27,22 @@ internal sealed class Thumbnails
         return Path.Combine(directory, url.Substring(UrlRoot.Length));
     }
 
+    internal static double? ImageAspect(string path)
+    {
+        try {
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                var frame = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None).Frames[0];
+                if (frame.PixelWidth <= 0 || frame.PixelHeight <= 0) return null;
+                int orientation = Orientation(frame);
+                return orientation >= 5 && orientation <= 8
+                    ? (double)frame.PixelHeight / frame.PixelWidth
+                    : (double)frame.PixelWidth / frame.PixelHeight;
+            }
+        } catch (Exception error) when (error is NotSupportedException || error is FileFormatException ||
+            error is IOException || error is UnauthorizedAccessException || error is ArgumentException ||
+            error is System.Runtime.InteropServices.COMException) { return null; }
+    }
+
     internal string Get(string url)
     {
         if (!url.StartsWith("/workspaces/", StringComparison.Ordinal) && !url.StartsWith(LinkedFiles.Prefix,StringComparison.Ordinal)) return null;

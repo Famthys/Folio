@@ -15,4 +15,4 @@ dotnet add $dependencyProject package Microsoft.Web.WebView2 --version 1.0.4314.
 pwsh -File .\native\build.ps1
 ```
 
-构建产物位于 `release-v114/Folio/`。运行目录中的 `Folio.exe` 即可打开应用。
+构建产物位于 `release-v122/Folio/`。运行目录中的 `Folio.exe` 即可打开应用。发布版本可在 [GitHub Releases](https://github.com/Famthys/Folio/releases) 下载，也可从 Folio 菜单检查更新。

@@ -3,26 +3,40 @@ import { mountMedia } from './media-player.mjs';
 import { mountDocument } from './document-player.mjs';
 import { cardFontSize } from './typography.mjs';
 
-export function pointerDrag(event, handle, onMove, onDone) {
+export function pointerDrag(event, handle, onMove, onDone, { captureAfter = 0 } = {}) {
   const pointer = event.pointerId;
   const start = [event.clientX, event.clientY];
-  handle.setPointerCapture(pointer);
+  const document = handle.ownerDocument;
+  const window = document.defaultView;
+  let captured = captureAfter === 0;
+  if (captured) handle.setPointerCapture(pointer);
   const move = next => {
-    if (next.pointerId === pointer) onMove(next.clientX - start[0], next.clientY - start[1], next);
+    if (next.pointerId !== pointer) return;
+    const dx = next.clientX - start[0], dy = next.clientY - start[1];
+    if (!captured && Math.hypot(dx, dy) >= captureAfter) {
+      handle.setPointerCapture(pointer);
+      captured = true;
+    }
+    onMove(dx, dy, next);
   };
   const done = next => {
     if (next.pointerId !== pointer) return;
-    handle.removeEventListener('pointermove', move);
-    handle.removeEventListener('pointerup', done);
-    handle.removeEventListener('pointercancel', done);
+    if (next.type === 'lostpointercapture' && next.buttons) return;
+    document.removeEventListener('pointermove', move, true);
+    document.removeEventListener('pointerup', done, true);
+    document.removeEventListener('pointercancel', done, true);
     handle.removeEventListener('lostpointercapture', done);
+    window.removeEventListener('blur', cancel);
     if (handle.hasPointerCapture(pointer)) handle.releasePointerCapture(pointer);
     onDone?.(next);
   };
-  handle.addEventListener('pointermove', move);
-  handle.addEventListener('pointerup', done);
-  handle.addEventListener('pointercancel', done);
+  const cancel = () => done({ pointerId: pointer, type: 'pointercancel' });
+  document.addEventListener('pointermove', move, true);
+  document.addEventListener('pointerup', done, true);
+  document.addEventListener('pointercancel', done, true);
   handle.addEventListener('lostpointercapture', done);
+  window.addEventListener('blur', cancel);
+  return cancel;
 }
 
 function webLinks(text) {
@@ -57,6 +71,18 @@ function inlineMarkdown(text) {
   });
 }
 
+function listItem(line) {
+  const match = line.match(/^[ \t]*(?:(\d{1,9})[.．、)）](?!\d)[ \t]*|[·•▪◦][ \t]*|[-*+][ \t]+)(\S.*)$/u);
+  return match && { number: match[1], text: match[2] };
+}
+
+function appendListItem(fragment, list, item, render) {
+  const tag = item.number ? 'ol' : 'ul';
+  if (list?.localName !== tag) { list = el(tag); fragment.append(list); }
+  list.append(el('li', { value: item.number }, render(item.text)));
+  return list;
+}
+
 export function markdown(target, text) {
   const fragment = document.createDocumentFragment();
   let list;
@@ -69,11 +95,9 @@ export function markdown(target, text) {
     }
     if (code) { code.push(line); continue; }
     const heading = line.match(/^(#{1,4})\s+(.+)$/);
-    const bullet = line.match(/^\s*([-*+]|\d+\.)\s+(.+)$/);
+    const bullet = listItem(line);
     if (bullet) {
-      const tag = /\d/.test(bullet[1]) ? 'ol' : 'ul';
-      if (list?.localName !== tag) { list = el(tag); fragment.append(list); }
-      list.append(el('li', {}, inlineMarkdown(bullet[2])));
+      list = appendListItem(fragment, list, bullet, inlineMarkdown);
       continue;
     }
     list = undefined;
@@ -146,7 +170,7 @@ export function syncField(root, asset, field, selection) {
     }
     if (node.dataset.previewField !== field) continue;
     if (node.dataset.previewMode === 'markdown') markdown(node, value);
-    else if (node.dataset.previewMode === 'links') renderNoteLinks(node, value);
+    else if (node.dataset.previewMode === 'note') renderNote(node, value);
     else if (node.dataset.previewMode === 'count') node.textContent = `${value.length.toLocaleString('zh-CN')} 字符`;
     else node.textContent = value || (field === 'text' ? '尚未添加正文。' : '—');
   }
@@ -157,23 +181,43 @@ export function textEditor(asset, options) {
     'aria-label': `编辑 ${asset.name}`, spellcheck: 'false' }), asset, 'text', options, asset.type === 'chapter' ? '编辑章节' : '编辑说明文本');
 }
 
-function renderNoteLinks(preview, text) {
-  const parts = webLinks(text);
-  const linked = parts.some(part => part instanceof HTMLAnchorElement);
-  preview.parentElement.classList.toggle('has-links', linked);
-  preview.replaceChildren(...(linked ? parts : []));
+function renderNote(preview, text) {
+  const lines = text.split(/\r?\n/);
+  const items = lines.map(listItem);
+  const hasList = items.some(Boolean);
+  let parts;
+  let formatted = hasList;
+  if (hasList) {
+    const fragment = document.createDocumentFragment();
+    let list;
+    lines.forEach((line, index) => {
+      const item = items[index];
+      if (item) list = appendListItem(fragment, list, item, webLinks);
+      else {
+        list = undefined;
+        fragment.append(el('div', { class: 'note-line' }, line ? webLinks(line) : '\u00a0'));
+      }
+    });
+    parts = [fragment];
+  } else {
+    parts = webLinks(text);
+    formatted = parts.some(part => part instanceof HTMLAnchorElement);
+  }
+  preview.parentElement.classList.toggle('has-preview', formatted);
+  preview.classList.toggle('has-list', hasList);
+  preview.replaceChildren(...(formatted ? parts : []));
 }
 
 function mountNote(host, asset, options) {
   const editor = textEditor(asset, options);
   const preview = el('div', { class: 'markdown note-links', tabindex: '0',
-    data: { forAsset: asset.id, previewField: 'text', previewMode: 'links' } });
+    data: { forAsset: asset.id, previewField: 'text', previewMode: 'note' } });
   const edit = button('编辑文本', 'edit', () => { note.classList.add('is-editing'); editor.focus(); }, 'icon-button note-edit', true);
   const note = el('div', { class: 'note-content' }, editor, preview, edit);
   editor.addEventListener('focus', () => note.classList.add('is-editing'));
   editor.addEventListener('blur', () => note.classList.remove('is-editing'));
   host.append(note);
-  renderNoteLinks(preview, asset.text || '');
+  renderNote(preview, asset.text || '');
 }
 
 export function textSearch(editor, showEditor = () => {}) {
@@ -341,6 +385,61 @@ function responsiveImage(host, image, asset, options, failed) {
   };
 }
 
+function mountImageViewer(host, image, asset, options) {
+  let scale = 1;
+  let x = 0, y = 0;
+  const stage = el('div', { class: 'image-viewer-stage', tabindex: '0', 'aria-label': '图片预览' }, image);
+  const reset = button('适应窗口', null, () => zoom(1), 'zoom-label');
+  reset.textContent = '100%';
+  const out = button('缩小图片', 'minus', () => zoom(scale / 1.25), 'icon-button', true);
+  const plus = button('放大图片', 'plus', () => zoom(scale * 1.25), 'icon-button', true);
+  const toolbar = el('div', { class: 'image-viewer-toolbar zoom-toolbar' }, out, reset, plus);
+  host.append(stage, toolbar);
+
+  function render() {
+    const width = stage.clientWidth, height = stage.clientHeight;
+    const fit = Math.min(width / (image.naturalWidth || 1), height / (image.naturalHeight || 1));
+    const limitX = Math.max(0, (image.naturalWidth * fit * scale - width) / 2);
+    const limitY = Math.max(0, (image.naturalHeight * fit * scale - height) / 2);
+    x = Math.max(-limitX, Math.min(limitX, x));
+    y = Math.max(-limitY, Math.min(limitY, y));
+    image.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${scale})`;
+    stage.classList.toggle('is-zoomed', Boolean(limitX || limitY));
+    reset.textContent = `${Math.round(scale * 100)}%`;
+    reset.setAttribute('aria-label', `当前 ${reset.textContent}，点击适应窗口`);
+    out.disabled = scale === 1;
+    plus.disabled = scale === 8;
+  }
+
+  function zoom(target, pivotX = 0, pivotY = 0) {
+    const next = Math.max(1, Math.min(8, target));
+    x = pivotX - (pivotX - x) * next / scale;
+    y = pivotY - (pivotY - y) * next / scale;
+    scale = next;
+    render();
+  }
+
+  stage.addEventListener('wheel', event => {
+    event.preventDefault();
+    if (!event.deltaY) return;
+    const bounds = stage.getBoundingClientRect();
+    zoom(scale * (event.deltaY < 0 ? 1.16 : 1 / 1.16), event.clientX - bounds.left - bounds.width / 2,
+      event.clientY - bounds.top - bounds.height / 2);
+  }, { passive: false });
+  stage.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !stage.classList.contains('is-zoomed')) return;
+    const startX = x, startY = y;
+    pointerDrag(event, stage, (dx, dy) => { x = startX + dx; y = startY + dy; render(); });
+  });
+  const resize = new ResizeObserver(render);
+  resize.observe(stage);
+  image.addEventListener('load', render);
+  const dispose = responsiveImage(stage, image, asset, options,
+    () => { stage.replaceChildren(empty('image', '图片无法显示', '可以在资源检索中定位原文件。')); toolbar.hidden = true; });
+  render();
+  return () => { resize.disconnect(); image.removeEventListener('load', render); dispose(); };
+}
+
 function mountDesign(host, asset, options) {
   const portrait = el('div', { class: 'design-portrait' });
   let live = true;
@@ -412,10 +511,11 @@ function mountDesign(host, asset, options) {
 }
 
 function mountMind(host, asset, options) {
-  const { modal: openPrompt, getScale } = options;
+  const { getScale } = options;
   const track = (label, settings) => options.track(label, [['assets', asset.id, 'nodes']], settings);
   const start = asset.nodes[0];
   let selected = start?.id;
+  let editor;
   let nodes = new Map();
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.classList.add('map-lines');
@@ -473,16 +573,12 @@ function mountMind(host, asset, options) {
     nodes.get(id).scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
-  async function addChild(sibling = false) {
+  function addChild(sibling = false) {
     const current = asset.nodes.find(node => node.id === selected);
     const parent = sibling && current?.parent ? asset.nodes.find(node => node.id === current.parent) : current;
     if (!parent) return;
-    const result = await openPrompt(sibling && current.parent ? '添加同级节点' : '添加子节点',
-      [{ name: 'title', label: '节点名称', max: 60 }], '新建');
-    const title = result?.title.trim();
-    if (!title) { focusNode(current.id); return; }
     const siblings = asset.nodes.filter(node => node.parent === parent.id);
-    const node = { id: uuid(), title, parent: parent.id, x: parent.x + nodes.get(parent.id).offsetWidth + 75,
+    const node = { id: uuid(), title: '', parent: parent.id, x: parent.x + nodes.get(parent.id).offsetWidth + 75,
       y: siblings.length ? Math.max(...siblings.map(item => item.y)) + 56 : parent.y };
     while (asset.nodes.some(item => Math.abs(item.x - node.x) < 195 && Math.abs(item.y - node.y) < 42)) node.y += 56;
     const done = track('添加思维导图节点');
@@ -490,21 +586,56 @@ function mountMind(host, asset, options) {
     asset.nodes.push(node);
     selected = node.id;
     render();
-    focusNode(node.id);
     done();
+    options.syncAsset?.(asset, host);
+    focusNode(node.id);
+    renameNode(node.id);
   }
 
-  async function renameNode(id = selected) {
+  function renameNode(id = selected) {
     const node = asset.nodes.find(item => item.id === id);
-    if (!node) return;
-    const result = await openPrompt('重命名节点', [{ name: 'title', label: '节点名称', value: node.title, max: 60 }]);
-    const title = result?.title.trim();
-    if (!title) { focusNode(id); return; }
-    const done = track('重命名思维导图节点');
-    node.title = title;
-    render();
-    focusNode(id);
-    done();
+    const item = nodes.get(id);
+    if (!node || !item || editor) return;
+    const input = editor = el('input', { class: `${item.className} node-name-input`,
+      'aria-label': '节点名称', value: node.title, maxlength: 60 });
+    input.style.width = `${Math.max(item.offsetWidth, 110)}px`;
+    position(input, node);
+    item.replaceWith(input);
+    nodes.set(id, input);
+    lines();
+    const finish = (commit, restoreFocus) => {
+      if (editor !== input) return;
+      editor = null;
+      if (!input.isConnected) return;
+      input.replaceWith(item);
+      nodes.set(id, item);
+      const title = input.value.trim();
+      if (commit && title !== node.title) {
+        const done = track('重命名思维导图节点');
+        node.title = title;
+        describeNode(item, node);
+        done();
+        options.syncAsset?.(asset, host);
+      }
+      lines();
+      if (restoreFocus) focusNode(id);
+    };
+    input.addEventListener('blur', () => finish(true, false));
+    input.addEventListener('keydown', event => {
+      if (event.isComposing || event.keyCode === 229 || !['Tab', 'Enter', 'Escape'].includes(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      finish(event.key !== 'Escape', true);
+    });
+    input.addEventListener('pointerdown', event => event.stopPropagation());
+    input.focus();
+    input.select();
+  }
+
+  function describeNode(item, node) {
+    item.textContent = node.title;
+    item.title = `${node.title || '空白节点'} · 双击编辑`;
+    item.setAttribute('aria-label', node.title || '空白节点');
   }
 
   function toggleBranch() {
@@ -516,20 +647,22 @@ function mountMind(host, asset, options) {
     render();
     focusNode(node.id);
     done();
+    options.syncAsset?.(asset, host);
   }
 
   function nodeKeys(event, node) {
-    const key = event.key;
+    if (event.isComposing || event.keyCode === 229) return;
+    const key = event.key.toLowerCase() === 'x' ? 'x' : event.key;
     const foldShortcut = key === '/' && (event.ctrlKey || event.metaKey);
     if (!foldShortcut && (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey)) return;
-    if (!foldShortcut && !['Tab', 'Enter', 'F2', 'Delete', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(key)) return;
+    if (!foldShortcut && !['Tab', 'Enter', 'F2', 'Delete', 'x', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(key)) return;
     event.preventDefault();
     event.stopPropagation();
     select(node.id);
     if (foldShortcut) toggleBranch();
-    else if (key === 'Tab' || key === 'Enter') void addChild(key === 'Enter');
-    else if (key === 'F2') void renameNode();
-    else if (key === 'Delete') { removeNode(); focusNode(selected); }
+    else if (key === 'Tab' || key === 'Enter') { if (!event.repeat) addChild(key === 'Enter'); }
+    else if (key === 'F2') renameNode();
+    else if (key === 'Delete' || key === 'x') { if (!event.repeat) void removeNode(); }
     else if (key === 'ArrowLeft') focusNode(node.parent);
     else if (key === 'ArrowRight') {
       if (node.folded) toggleBranch();
@@ -540,19 +673,24 @@ function mountMind(host, asset, options) {
     }
   }
 
-  function removeNode() {
+  async function removeNode() {
     const node = asset.nodes.find(item => item.id === selected);
     if (!node?.parent) return;
+    if (!await options.confirmRemoval(`删除「${node.title || '空白节点'}」？`, '子节点会移到上一级。') ||
+        !host.isConnected || !asset.nodes.includes(node)) return;
     const done = track('移除思维导图节点');
     for (const child of asset.nodes.filter(item => item.parent === node.id)) child.parent = node.parent;
     asset.nodes.splice(asset.nodes.indexOf(node), 1);
     selected = node.parent;
     render();
     done();
+    options.syncAsset?.(asset, host);
+    focusNode(selected);
   }
 
   function render() {
     for (const element of nodes.values()) element.remove();
+    editor = null;
     nodes = new Map();
     const byId = new Map(asset.nodes.map(node => [node.id, node]));
     for (const node of asset.nodes) {
@@ -563,7 +701,7 @@ function mountMind(host, asset, options) {
         ancestor = byId.get(ancestor.parent);
       }
       if (ancestor?.folded) continue;
-      const item = el('button', { type: 'button', class: `map-node${node.parent ? '' : ' is-root'}`, title: `${node.title} · 双击编辑`,
+      const item = el('button', { type: 'button', class: `map-node${node.parent ? '' : ' is-root'}`,
         'aria-expanded': asset.nodes.some(child => child.parent === node.id) ? String(!node.folded) : null,
         onclick: () => select(node.id), ondblclick: () => renameNode(node.id), onkeydown: event => nodeKeys(event, node),
         onpointerdown: event => {
@@ -585,7 +723,8 @@ function mountMind(host, asset, options) {
             done({ cancel });
             if (cancel) render();
           });
-        } }, node.title);
+        } });
+      describeNode(item, node);
       position(item, node);
       nodes.set(node.id, item);
       plane.append(item);
@@ -605,11 +744,19 @@ function mountMind(host, asset, options) {
 }
 
 export function mountContent(host, asset, card, options) {
+  if (asset.type === 'workspace') {
+    if (asset.synopsis) host.append(el('p', { class: 'workspace-synopsis', title: asset.synopsis }, asset.synopsis));
+    return () => {};
+  }
   if (asset.type === 'video' || asset.type === 'audio') return mountMedia(host, asset);
   if (asset.type === 'pdf' || asset.type === 'deck') return mountDocument(host, asset, card, options);
   if (asset.type === 'image') {
     const image = el('img', { class: 'preview-image', alt: asset.name, draggable: 'false', decoding: 'async' });
-    image.style.objectFit = options.compare || options.focus ? 'contain' : (card.mode || 'contain');
+    if (options.focus) return mountImageViewer(host, image, asset, options);
+    image.style.objectFit = 'contain';
+    image.addEventListener('load', () => {
+      if (image.naturalHeight) options.onImageLoad?.(image.naturalWidth / image.naturalHeight);
+    });
     host.append(image);
     return responsiveImage(host, image, asset, options,
       () => host.replaceChildren(empty('image', '图片无法显示', '可以在资源检索中定位原文件。')));

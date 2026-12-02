@@ -53,7 +53,39 @@ internal sealed class ProjectVersions
     {
         var copy = new Map(project);
         copy.Remove("camera");
+        copy["assets"] = Data.Items(Data.Get(project, "assets")).Select(item => {
+            var asset = Data.Object(item);
+            var canvas = Data.Get(asset, "canvas") as Map;
+            if (Data.Text(asset, "type") != "workspace" || canvas == null) return item;
+            var snapshot = new Map(canvas);
+            snapshot.Remove("camera");
+            return new Map(asset) { ["canvas"] = snapshot };
+        }).ToArray();
         return Data.Encode(copy);
+    }
+
+    static int CardCount(Map project)
+    {
+        var workspaces = new Dictionary<string, Map>();
+        foreach (var item in Data.Items(Data.Get(project, "assets"))) {
+            var asset = Data.Object(item);
+            var canvas = Data.Get(asset, "canvas") as Map;
+            if (Data.Text(asset, "type") == "workspace" && canvas != null) workspaces[Data.Text(asset, "id")] = canvas;
+        }
+        var pending = new Stack<Map>();
+        pending.Push(project);
+        int count = 0;
+        while (pending.Count != 0) {
+            foreach (var item in Data.Items(Data.Get(pending.Pop(), "cards"))) {
+                count++;
+                string id = Data.Text(Data.Object(item), "asset");
+                Map child;
+                if (!workspaces.TryGetValue(id, out child)) continue;
+                workspaces.Remove(id);
+                pending.Push(child);
+            }
+        }
+        return count;
     }
 
     internal void Auto(Map project)
@@ -73,7 +105,7 @@ internal sealed class ProjectVersions
     internal void Capture(Map project, string reason)
     {
         string time = DateTimeOffset.UtcNow.UtcDateTime.Ticks.ToString("D19",CultureInfo.InvariantCulture);
-        string count = Data.Items(Data.Get(project,"cards")).Count().ToString(CultureInfo.InvariantCulture);
+        string count = CardCount(project).ToString(CultureInfo.InvariantCulture);
         string name = time + "-" + reason + "-" + count + "-" + Guid.NewGuid().ToString("N");
         Data.WriteCompressed(Path.Combine(directory,name + Extension),Data.Encode(project));
     }

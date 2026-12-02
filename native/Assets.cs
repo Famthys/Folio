@@ -85,6 +85,10 @@ internal sealed class Assets
         string staging = target + ".pending";
         var asset = new Map { ["id"] = id, ["name"] = name, ["ext"] = ext, ["type"] = type, ["size"] = info.Length,
             ["url"] = AssetUrl(project, id, Uri.EscapeDataString(name)), ["added"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
+        if (type == "image" && ext != "svg" && !Data.Bool(scope)) {
+            double? aspect = Thumbnails.ImageAspect(info.FullName);
+            if (aspect.HasValue) asset["imageAspect"] = aspect.Value;
+        }
         if (links != null && !LinkedFiles.IsUnder(info.FullName, folder)) {
             var relative = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string material = ModelDependencies(info, ext, (file, origin) => {

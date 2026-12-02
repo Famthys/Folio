@@ -1,11 +1,11 @@
 import { Agenda } from './agenda.mjs';
-import { Board } from './board.mjs';
+import { Board, cardName, cardSize, fileNameSuffix } from './board.mjs';
 import { markdown, mountContent, syncField, textEditor, textSearch } from './content.mjs';
 import { WorkspaceHistory } from './history.mjs';
 import { pauseMedia } from './media-player.mjs';
 import { mediaType } from './media-types.mjs';
 import { previewType } from './preview-types.mjs';
-import { emptyState, newProject } from './state.mjs';
+import { emptyState, newCanvas, newProject } from './state.mjs';
 import { createThemePicker } from './themes.mjs';
 import { applyCardTypography, cardFonts, cardFontSize } from './typography.mjs';
 import { button, closeDialog, el, empty, icon, kindIcon, kindLabel, modal, showDialog, toast, uuid } from './ui.mjs';
@@ -14,25 +14,43 @@ const desktop = window.desktop;
 const host = document.querySelector('#board-host');
 const popups = document.querySelector('#popups');
 const dialog = document.querySelector('#dialog');
+function finishStartup() {
+  const splash = document.querySelector('#startup-splash');
+  if (!splash) return;
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) { splash.remove(); return; }
+  const remove = () => splash.remove();
+  splash.addEventListener('animationend', event => { if (event.target === splash) remove(); });
+  splash.classList.add('is-ready');
+  setTimeout(remove, 240);
+}
+
 let state;
 try { state = await desktop.load() || emptyState(); }
 catch (error) {
   host.append(empty('folder', '无法打开工程数据', error.message));
   document.querySelector('#window-controls').append(button('关闭窗口', 'close', () => desktop.window('close'), 'window-button window-close', true));
   desktop.onClose(() => desktop.window('close'));
+  finishStartup();
   throw error;
 }
 state.agendaOpen ??= false;
 state.agendaCollapsed ??= false;
 function prepareProject(project) {
+  let changed = project.groups == null || project.checklist == null || project.events == null;
   project.groups ??= [];
   project.checklist ??= {};
   project.events ??= [];
-  for (const asset of project.assets) if (asset.type === 'file' && asset.url) asset.type = mediaType(asset.ext) || previewType(asset.ext) || asset.type;
+  for (const asset of project.assets) {
+    if (asset.type !== 'file' || !asset.url) continue;
+    const type = mediaType(asset.ext) || previewType(asset.ext);
+    if (type) { asset.type = type; changed = true; }
+  }
+  return changed;
 }
-state.projects.forEach(prepareProject);
+const migratedOnStartup = state.projects.reduce((changed, project) => prepareProject(project) || changed, false);
 const activeProject = () => state.projects.find(item => item.id === state.active) || state.projects[0];
 let board;
+let workspacePath = [];
 let projectPicker;
 let contextMenu;
 let contextSubmenu;
@@ -52,6 +70,7 @@ const track = (project, label, paths, settings) => history.track(project, label,
 function editorOptions(project) {
   return {
     track: (label, paths, settings) => track(project, label, paths, settings),
+    confirmRemoval,
     separate: () => history.separate(project),
     getAsset: id => project.assets.find(asset => asset.id === id),
     syncContent: (asset, field, selection) => {
@@ -109,7 +128,7 @@ async function closeWindow() {
 const mark = el('span', { class: 'mark', 'aria-hidden': 'true' });
 const brand = el('button', { type: 'button', class: 'brand', title: '切换工程 · Ctrl+Shift+O', 'aria-label': '切换工程',
   'aria-keyshortcuts': 'Control+Shift+O', 'aria-expanded': 'false', onclick: toggleProjects }, mark, el('span', {}, 'Folio'));
-const projectName = el('span', { class: 'window-project', id: 'window-project' });
+const projectName = el('nav', { class: 'window-project', id: 'window-project', 'aria-label': '当前工作区' });
 document.querySelector('#title-left').append(brand, el('span', { class: 'title-sep' }), projectName);
 const agenda = new Agenda(popups, { project: activeProject, state, save, modal, track });
 const calendarToggle = button('显示或隐藏清单与日程', 'calendarDay', toggleAgenda, 'window-button agenda-toggle', true);
@@ -151,14 +170,26 @@ function stepHistory(direction) {
   hideContext();
   hideProjects();
   const currentFocus = focusView?.view.card.id;
-  board.syncHistory(entry.patches);
+  const scope = board.scope;
+  validateWorkspacePath(project);
+  if (workspacePath.at(-1) !== scope) {
+    mountProject();
+    toast(`${direction === 'undo' ? '已撤回' : '已重做'}${entry.label}`);
+    return;
+  }
+  const canvasPatches = entry.patches.flatMap(patch => {
+    const [root, id, field] = patch.path;
+    if (root === 'assets' && field === 'canvas') return scope?.id === id ? [{ ...patch, path: patch.path.slice(3) }] : [];
+    return scope && ['cards', 'groups', 'connections'].includes(root) ? [] : [patch];
+  });
+  board.syncHistory(canvasPatches);
   for (const { path } of entry.patches) {
     if (path[0] !== 'assets' || !['profile', 'text'].includes(path[2])) continue;
     const asset = project.assets.find(item => item.id === path[1]);
     if (asset) syncField(document, asset, path.slice(2).join('.'), entry.caret?.[direction === 'undo' ? 'before' : 'after']);
   }
   if (entry.patches.some(({ path }) => ['checklist', 'events'].includes(path[0]))) renderAgenda();
-  if (entry.patches.some(({ path }) => path[0] === 'name')) updateProjectName();
+  if (entry.patches.some(({ path }) => path[0] === 'name' || path[0] === 'assets')) updateProjectName();
   if (writingAsset && !project.assets.some(asset => asset.id === writingAsset)) closeDialog();
   if (currentFocus) {
     const view = board.cards.get(currentFocus);
@@ -181,21 +212,61 @@ function toggleAgenda() {
 }
 
 function updateProjectName() {
-  projectName.textContent = activeProject()?.name || '';
-  projectName.title = projectName.textContent;
+  const project = activeProject();
+  if (!project) { projectName.replaceChildren(); return; }
+  const names = [project.name, ...workspacePath.map(scope => scope.name)];
+  projectName.replaceChildren(...names.flatMap((name, depth) => [
+    depth ? el('span', { class: 'workspace-separator', 'aria-hidden': 'true' }, ' / ') : null,
+    depth === names.length - 1 ? el('span', { title: name, 'aria-current': 'location' }, name)
+      : button(name, null, () => navigateWorkspace(depth), 'workspace-crumb')
+  ]).filter(Boolean));
+}
+
+function validateWorkspacePath(project) {
+  let canvas = project;
+  workspacePath = workspacePath.flatMap((scope, index) => {
+    if (!canvas || !canvas.cards.some(card => card.asset === scope.id)) { canvas = null; return []; }
+    const asset = project.assets.find(item => item.id === scope.id);
+    if (!asset?.canvas) { canvas = null; return []; }
+    canvas = asset.canvas;
+    return [asset];
+  });
+}
+
+function navigateWorkspace(depth) {
+  workspacePath = workspacePath.slice(0, depth);
+  mountProject();
+  board?.root.focus({ preventScroll: true });
+}
+
+function openCard(view) {
+  if (view.asset.type !== 'workspace') { openFocus(view); return; }
+  if (dialog.open || board.cards.get(view.card.id) !== view || !view.asset.canvas) return;
+  workspacePath.push(view.asset);
+  mountProject();
+  board.root.focus({ preventScroll: true });
 }
 
 function mountProject() {
+  const project = activeProject();
+  if (board?.project !== project) workspacePath = [];
+  else validateWorkspacePath(project);
   if (board) history.separate(board.project);
+  hideContext();
+  hideProjects();
   closeFocus(false);
   board?.destroy();
   board = undefined;
   updateProjectName();
-  const project = activeProject();
-  if (project) board = new Board(host, project, { save, modal, ...editorOptions(project), reserve: () => state.agendaOpen && !state.agendaCollapsed && !state.agendaPosition,
-    commands: { pick: point => trackFileOperation(chooseImport(point)),
+  const scope = workspacePath.at(-1);
+  if (project) board = new Board(host, project, { save, modal, scope, ...editorOptions(project),
+    track: (label, paths, settings) => track(project, label, paths.map(path =>
+      scope && ['cards', 'groups', 'connections'].includes(path[0]) ? ['assets', scope.id, 'canvas', ...path] : path), settings),
+    reserve: () => state.agendaOpen && !state.agendaCollapsed && !state.agendaPosition,
+    commands: { exit: () => navigateWorkspace(workspacePath.length - 1), pick: point => trackFileOperation(chooseImport(point)),
       import: (files, point) => trackFileOperation(importFiles(point, files)), menu: showContext,
-      focus: openFocus, photo: choosePhoto, rename: renameAsset } });
+      focus: openCard, photo: choosePhoto, rename: renameAsset, editConnection,
+      deleteConnection: confirmDeleteConnection } });
   else host.replaceChildren(el('div', { class: 'canvas', 'aria-label': '空白工作台' },
     empty('folder', '打开或新建工程', null, el('div', { class: 'empty-project-actions' },
       button('新建工程', 'plus', () => editProject(), 'button primary'),
@@ -240,7 +311,8 @@ function toggleProjects(event) {
       desktop.unpackWorkspace && button('导入工程包', 'upload', () => trackFileOperation(unpackWorkspace()), 'project-select'),
       desktop.revealWorkspaceRoot && button('工程总目录', 'folder', () => {
         hideProjects(); desktop.revealWorkspaceRoot().catch(error => toast(error.message, true));
-      }, 'project-select')));
+      }, 'project-select')),
+    desktop.checkUpdate && el('div', { class: 'project-folder' }, button('检查更新', 'download', checkForUpdate, 'project-select')));
   popups.append(projectPicker);
   brand.setAttribute('aria-controls', projectPicker.id);
   brand.setAttribute('aria-expanded', 'true');
@@ -257,6 +329,33 @@ function projectKeys(event) {
     : (cursor + (event.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length;
   event.preventDefault();
   buttons[index]?.focus();
+}
+
+async function checkForUpdate() {
+  hideProjects();
+  if (dialog.open) return;
+  const status = el('p', { class: 'dialog-detail', role: 'status' }, '正在检查 GitHub 发布版本…');
+  const body = el('div', { class: 'dialog-form' }, status);
+  utility('检查更新', 'download', '', body);
+  try {
+    const result = await desktop.checkUpdate();
+    if (!dialog.contains(body)) return;
+    const messages = {
+      current: '已是最新版本',
+      available: '有可用更新',
+      'local-newer': '本机版本比 GitHub 发布版本更新',
+      unpublished: 'GitHub 还没有发布正式版本',
+      timeout: '连接 GitHub 超时',
+      unavailable: '暂时无法读取 GitHub 版本'
+    };
+    status.textContent = messages[result.status] || messages.unavailable;
+    body.append(el('p', { class: 'dialog-detail' }, `当前版本 ${result.current}${result.latest ? ` · GitHub ${result.latest}` : ''}`));
+    if (result.status !== 'current') body.append(el('div', { class: 'dialog-actions' },
+      button(result.status === 'available' ? '查看并下载' : '打开发布页', 'globe',
+        () => desktop.web(result.url).catch(error => toast(error.message, true)), 'button primary')));
+  } catch {
+    if (dialog.contains(body)) status.textContent = '检查更新失败，请稍后重试。';
+  }
 }
 
 async function editProject(project) {
@@ -301,11 +400,23 @@ async function importFiles(point, files, folder = false) {
     const { assets, issues } = await (files ? desktop.importDrop(projectId, files, false, true)
       : folder ? desktop.pickFolder(projectId)
       : (desktop.pickLinked || desktop.pick)(projectId));
-    const destination = board.project.id === projectId ? board : origin;
-    const columns = Math.min(4, Math.max(1, Math.floor(board.size().x / (570 * board.camera.k))));
-    const entries = assets.map((asset, index) => {
+    const destination = board?.canvas === origin.canvas ? board : origin;
+    if (origin.scope && !origin.project.assets.includes(origin.scope)) return;
+    const rowWidth = Math.max(650, destination.size().x * .8 / destination.camera.k);
+    const gap = 28;
+    let x = 0, y = 0, rowHeight = 0;
+    const entries = assets.map(asset => {
       if (asset.type === 'text' && asset.text.length >= 2000) asset.type = 'chapter';
-      return { asset, point: { x: point.x + (index % columns) * 680, y: point.y + Math.floor(index / columns) * 470 } };
+      const [width, height] = cardSize(asset);
+      if (x && x + width > rowWidth) {
+        x = 0;
+        y += rowHeight + gap;
+        rowHeight = 0;
+      }
+      const entry = { asset, point: { x: point.x + x, y: point.y + y } };
+      x += width + gap;
+      rowHeight = Math.max(rowHeight, height);
+      return entry;
     });
     if (entries.length) destination.addAssets(entries, entries.length > 1 ? `导入 ${entries.length} 个文件` : '导入文件');
     if (assets.length) toast(`已导入 ${assets.length} 个文件`);
@@ -519,6 +630,28 @@ async function addMind(point) {
   board.addAsset({ id: uuid(), type: 'mind', name, nodes: [{ id: uuid(), title: name, x: 35, y: 104, parent: null }] }, point, '新建思维导图');
 }
 
+async function editWorkspace(point, view) {
+  const source = board;
+  const asset = view?.asset;
+  const result = await modal(asset ? '编辑子工作区' : '新建子工作区', [
+    { name: 'name', label: '标题', value: asset?.name, max: 100 },
+    { name: 'synopsis', label: '梗概', value: asset?.synopsis, required: false, max: 400, multiline: true }
+  ], asset ? '保存' : '新建');
+  const name = result?.name.trim();
+  if (!name || board !== source) return;
+  const synopsis = result.synopsis.trim();
+  if (asset) {
+    const done = track(source.project, '编辑子工作区', [['assets', asset.id, 'name'], ['assets', asset.id, 'synopsis']]);
+    Object.assign(asset, { name, synopsis });
+    source.remount(view);
+    done();
+  } else {
+    const created = source.addAsset({ id: uuid(), type: 'workspace', name, synopsis, parent: source.scope?.id || null,
+      canvas: newCanvas() }, point, '新建子工作区');
+    created.header.focus({ preventScroll: true });
+  }
+}
+
 function hideContext() {
   contextSubmenu?.remove();
   contextSubmenu = undefined;
@@ -526,7 +659,7 @@ function hideContext() {
   contextMenu = undefined;
 }
 
-function showContext(event, view, point, frameGroup) {
+function showContext(event, view, point, frameGroup, relation) {
   hideContext();
   hideProjects();
   const entry = (label, symbol, action, shortcut, special = '') => {
@@ -575,7 +708,7 @@ function showContext(event, view, point, frameGroup) {
           } else menuKeys(submenu, event);
         } },
       entry('文本', 'note', () => addText(point)), entry('设计卡', 'image', () => addDesign(point)),
-      entry('思维导图', 'map', () => addMind(point)));
+      entry('思维导图', 'map', () => addMind(point)), entry('子工作区', 'folder', () => editWorkspace(point)));
       document.body.append(submenu);
       contextSubmenu = submenu;
       create.setAttribute('aria-expanded', 'true');
@@ -589,20 +722,23 @@ function showContext(event, view, point, frameGroup) {
     if (keyboard) contextSubmenu.querySelector('button')?.focus();
   }
 
-  const matchedGroup = frameGroup || board.project.groups.find(group => board.groupMatchesSelection(group));
+  const matchedGroup = frameGroup || board.canvas.groups.find(group => board.groupMatchesSelection(group));
   const selectionActions = [];
   if (board.boxSelected && board.selection.size === 2) {
     const [first, second] = board.selection;
     const wire = board.connectionBetween(first, second);
-    selectionActions.push(wire ? entry('移除连线', 'link', () => board.removeConnection(wire))
-      : entry('连接卡片', 'link', () => board.connect(first, second)));
+    if (wire) selectionActions.push(entry('编辑关系', 'link', () => editConnection(wire)),
+      entry('移除连线', 'close', () => board.removeConnection(wire)));
+    else selectionActions.push(entry('连接卡片', 'link', () => board.connect(first, second)));
   }
   if (comparisonSelection().length >= 2) selectionActions.push(entry('并排对比', 'compare', comparePrompt, 'Ctrl+Shift+C'));
   if (board.selection.size >= 2 && !matchedGroup) selectionActions.push(entry('新建分组', 'board', () => editGroup(), 'Ctrl+Shift+G'));
-  if (matchedGroup) selectionActions.push(entry('重命名分组', 'edit', () => editGroup(matchedGroup)),
+  if (matchedGroup) selectionActions.push(entry('分组设置', 'edit', () => editGroup(matchedGroup)),
     entry('取消分组', 'close', () => board.ungroup(matchedGroup)));
   let items;
-  if (frameGroup) items = selectionActions;
+  if (relation) items = [entry('编辑关系', 'edit', () => editConnection(relation), 'Enter'),
+    entry('移除连线', 'close', () => board.removeConnection(relation), 'X')];
+  else if (frameGroup) items = selectionActions;
   else if (!view) {
     const arrow = icon('right', 14);
     arrow.classList.add('menu-arrow');
@@ -615,16 +751,15 @@ function showContext(event, view, point, frameGroup) {
       entry('资源检索', 'search', () => openResources(point), 'Ctrl+K')];
   } else {
     const editCard = (label, update) => {
-      const done = track(board.project, label, [['cards', view.card.id]]);
+      const done = board.options.track(label, [['cards', view.card.id]]);
       update();
       done();
     };
-    const rotate = () => editCard('旋转卡片', () => {
-      view.card.angle = (view.card.angle + 15) % 360;
-      board.update(view);
-      board.updateGroups();
-    });
     const special = [];
+    const sourceFile = view.asset.type === 'design' ? view.asset.photo?.url : view.asset.url;
+    if (desktop.editFile && /^\/(linked|workspaces)\//.test(sourceFile || '')) special.push(
+      entry(view.asset.type === 'design' ? '编辑原图' : '编辑', 'edit',
+        () => desktop.editFile(sourceFile).catch(error => toast(error.message, true))));
     if (['pdf', 'deck'].includes(view.asset.type) || view.asset.ext === 'blend') {
       special.push(entry('在文件夹中查看', 'folder', () => desktop.reveal(view.asset.url)));
     }
@@ -634,18 +769,15 @@ function showContext(event, view, point, frameGroup) {
         view.card.mode = view.card.mode === 'markdown' ? null : 'markdown';
         board.remount(view);
       })));
-    if (view.asset.type === 'chapter') special.push(entry(view.card.expanded ? '折叠正文' : '展开正文', 'note', () => board.toggleChapter(view)),
+    if (view.asset.type === 'chapter') special.push(entry(view.card.expanded ? '折叠正文' : '展开正文', 'note', () => board.toggleCard(view)),
       entry('转为说明文本', 'note', () => board.changeTextType(view.asset, 'text')));
-    if (view.asset.type === 'image') special.push(entry(view.card.mode === 'cover' ? '显示完整图片' : '填充图片卡片', 'image', () => editCard('切换图片显示方式', () => {
-      view.card.mode = view.card.mode === 'cover' ? 'contain' : 'cover';
-      board.remount(view);
-    })));
-    items = [...selectionActions, selectionActions.length && sep(), entry('全画布查看', 'fit', () => openFocus(view), 'Enter'),
+    if (view.asset.type === 'workspace') special.push(entry('编辑子工作区', 'edit', () => editWorkspace(point, view)),
+      entry(view.card.expanded === false ? '展开梗概' : '折叠梗概', 'note', () => board.toggleCard(view)));
+    items = [...selectionActions, selectionActions.length && sep(),
+      entry(view.asset.type === 'workspace' ? '进入子工作区' : '全画布查看', view.asset.type === 'workspace' ? 'folder' : 'fit', () => openCard(view), 'Enter'),
       ...special, sep(),
-      entry('文字样式', 'edit', () => editTypography(view)), entry('置于最上层', 'board', () => editCard('调整卡片层级', () => board.raise(view))),
-      entry('顺时针旋转 15°', 'rotate', rotate), view.card.angle ? entry('恢复水平', 'align', () => editCard('恢复卡片水平', () => {
-        view.card.angle = 0; board.update(view); board.updateGroups();
-      })) : null, sep(), entry('移出画布', 'close', () => { board.remove(view.card); toast('已移出画布，可从资源检索中重新添加'); }, null, 'danger')];
+      entry('文字样式', 'edit', () => editTypography(view)), sep(),
+      entry('删除卡片', 'close', () => confirmDeleteCards(view), 'X', 'danger')];
   }
   menu = el('div', { class: 'context-menu float-panel', role: 'menu', 'aria-label': view ? '卡片操作' : '画布操作',
     onpointerover: event => {
@@ -669,19 +801,108 @@ function showContext(event, view, point, frameGroup) {
   if (!event.clientX && !event.clientY) menu.querySelector('button')?.focus();
 }
 
+function confirmRemoval(title, detail) {
+  if (dialog.open) return Promise.resolve(false);
+  const cancel = button('取消', null, () => closeDialog(false));
+  const accept = button('删除', null, () => closeDialog(true), 'button destructive');
+  const content = el('div', { class: 'dialog-form' },
+    el('div', { class: 'dialog-title' }, el('h2', {}, title)),
+    detail && el('p', { class: 'dialog-detail' }, detail),
+    el('div', { class: 'dialog-actions' }, cancel, accept));
+  return new Promise(resolve => { showDialog(content, '', resolve); cancel.focus(); });
+}
+
+async function confirmDeleteCards(view, onlyThisCard = false) {
+  const source = board;
+  if (!source || source.cards.get(view.card.id) !== view) return;
+  const ids = !onlyThisCard && source.selection.has(view.card.id) ? [...source.selection] : [view.card.id];
+  const title = ids.length === 1 ? `删除「${cardName(view.asset)}」？` : `删除选中的 ${ids.length} 张卡片？`;
+  const confirmed = await confirmRemoval(title, '卡片会从当前画布移除，源文件保留。');
+  if (!confirmed || board !== source) return;
+  if (focusView && ids.includes(focusView.view.card.id)) closeFocus(false);
+  const count = source.removeCards(ids);
+  if (count) {
+    source.root.focus({ preventScroll: true });
+    toast(`已删除 ${count} 张卡片，可撤回`);
+  }
+}
+
+async function confirmDeleteConnection(wire) {
+  const source = board;
+  if (!source || !await confirmRemoval('删除这条连线？') || board !== source || !source.canvas.connections.includes(wire)) return;
+  source.removeConnection(wire);
+  source.root.focus({ preventScroll: true });
+}
+
+async function editConnection(wire) {
+  const source = board;
+  if (!source || dialog.open) return;
+  const from = source.cards.get(wire.from), to = source.cards.get(wire.to);
+  if (!from || !to) return;
+  const label = el('input', { value: wire.label || '', maxlength: 24, placeholder: '如 参考、延伸、前置' });
+  const direction = el('select', {}, [
+    ['none', '无箭头'], ['forward', '起点 → 终点'], ['backward', '起点 ← 终点'], ['both', '起点 ↔ 终点']
+  ].map(([value, text]) => el('option', { value }, text)));
+  direction.value = wire.direction || 'none';
+  const style = el('select', {}, [['solid', '实线'], ['dashed', '虚线']].map(([value, text]) => el('option', { value }, text)));
+  style.value = wire.style || 'solid';
+  const form = el('form', { class: 'dialog-form', onsubmit: event => {
+    event.preventDefault();
+    closeDialog({ label: label.value.trim(), direction: direction.value, style: style.value });
+  } }, el('div', { class: 'dialog-title' }, el('h2', {}, '编辑关系')),
+  el('div', { class: 'relation-pair' }, el('span', { title: cardName(from.asset) }, cardName(from.asset)),
+    icon('link', 15), el('span', { title: cardName(to.asset) }, cardName(to.asset))),
+  el('label', { class: 'field' }, '关系说明', label),
+  el('div', { class: 'group-style-fields' }, el('label', { class: 'field' }, '方向', direction),
+    el('label', { class: 'field' }, '线型', style)),
+  el('div', { class: 'dialog-actions' }, button('取消', null, () => closeDialog()),
+    el('button', { type: 'submit', class: 'button primary' }, '保存')));
+  const result = await new Promise(resolve => { showDialog(form, '', resolve); label.focus(); });
+  if (!result || board !== source || !source.canvas.connections.includes(wire)) return;
+  const done = source.options.track('编辑卡片关系', [['connections', wire.id]]);
+  Object.assign(wire, result);
+  source.selectConnection(wire.id);
+  source.renderConnections();
+  source.connectionPaths.find(entry => entry.wire === wire)?.group.focus({ preventScroll: true });
+  done();
+}
+
 async function editGroup(group) {
   const source = board;
   const selected = [...source.selection];
   if (!group && selected.length < 2) { toast('先框选至少两张卡片'); return; }
-  const result = await modal(group ? '重命名分组' : '新建分组', [{ name: 'name', label: '分组名称', value: group?.name || `分组 ${source.project.groups.length + 1}`, max: 60 }], group ? '保存' : '新建');
-  const name = result?.name.trim();
-  if (!name || board !== source) return;
+  const name = el('input', { required: '', maxlength: 60, value: group?.name || `分组 ${source.canvas.groups.length + 1}` });
+  const style = el('select', {}, [['solid', '实线'], ['dashed', '虚线'], ['dotted', '点线']]
+    .map(([value, label]) => el('option', { value }, label)));
+  style.value = group?.border?.style || 'solid';
+  const width = el('select', {}, [1, 2, 3].map(value => el('option', { value }, `${value} px`)));
+  width.value = group?.border?.width || 1;
+  const color = el('input', { type: 'color', value: group?.border?.color || '#839f93', 'aria-label': '自定义边框颜色' });
+  const colorMode = el('select', { onchange: () => { color.hidden = colorMode.value !== 'custom'; } },
+    el('option', { value: 'theme' }, '跟随主题'), el('option', { value: 'custom' }, '自定义'));
+  colorMode.value = group?.border?.color ? 'custom' : 'theme';
+  color.hidden = colorMode.value !== 'custom';
+  const form = el('form', { class: 'dialog-form', onsubmit: event => {
+    event.preventDefault();
+    if (!name.value.trim()) { name.focus(); return; }
+    closeDialog({ name: name.value.trim(), border: {
+      style: style.value, width: Number(width.value), color: colorMode.value === 'custom' ? color.value : null
+    } });
+  } }, el('div', { class: 'dialog-title' }, el('h2', {}, group ? '分组设置' : '新建分组')),
+  el('label', { class: 'field' }, '分组名称', name),
+  el('div', { class: 'group-style-fields' }, el('label', { class: 'field' }, '边框线型', style),
+    el('label', { class: 'field' }, '边框粗细', width)),
+  el('div', { class: 'group-color-fields' }, el('label', { class: 'field' }, '边框颜色', colorMode), color),
+  el('div', { class: 'dialog-actions' }, button('取消', null, () => closeDialog()),
+    el('button', { type: 'submit', class: 'button primary' }, group ? '保存' : '新建')));
+  const result = await new Promise(resolve => showDialog(form, '', resolve));
+  if (!result || board !== source) return;
   if (group) {
-    const done = track(source.project, '重命名分组', [['groups', group.id, 'name']]);
-    group.name = name;
+    const done = source.options.track('修改分组设置', [['groups', group.id]]);
+    Object.assign(group, result);
     source.renderGroups();
     done();
-  } else source.createGroup(name, selected);
+  } else source.createGroup(result.name, selected, result.border);
 }
 
 function openFocus(view, editChapter = false) {
@@ -701,7 +922,7 @@ function openFocus(view, editChapter = false) {
     openFocus(current.cards.get(view.card.id), true);
   });
   const overlay = el('section', { class: 'canvas-focus', 'aria-label': '全画布查看' },
-    el('header', { class: 'focus-header' }, icon(kindIcon[asset.type], 19), el('h2', {}, asset.name), editText, exportText, close), media);
+    el('header', { class: 'focus-header' }, icon(kindIcon[asset.type], 19), el('h2', {}, cardName(asset)), editText, exportText, close), media);
   focusView = { current, view, overlay };
   const session = focusView;
   host.inert = true;
@@ -725,15 +946,17 @@ function closeFocus(restore = true) {
 
 function renameAsset(view, value) {
   const project = board.project;
-  const name = value.trim();
-  if (!name || name === view.asset.name) return;
+  let prefix = value.trim();
+  const suffix = fileNameSuffix(view.asset);
+  if (suffix && prefix.toLowerCase().endsWith(suffix.toLowerCase())) prefix = prefix.slice(0, -suffix.length).trimEnd();
+  if (!prefix) return;
+  const name = prefix + suffix;
+  if (name === view.asset.name) return;
   const done = track(project, '重命名卡片', [['assets', view.asset.id, 'name']]);
   view.asset.name = name;
   for (const card of board.cards.values()) {
     if (card.asset !== view.asset) continue;
-    card.title.textContent = name;
-    card.title.title = name;
-    card.element.setAttribute('aria-label', name);
+    board.syncTitle(card);
   }
   done();
 }
@@ -753,7 +976,7 @@ async function editTypography(view) {
     el('button', { type: 'submit', class: 'button primary' }, '应用')));
   const result = await new Promise(resolve => showDialog(form, '', resolve));
   if (!result || board !== current || current.cards.get(card.id) !== view) return;
-  const done = track(current.project, '调整卡片文字样式', [['cards', card.id, 'fontFamily'], ['cards', card.id, 'fontSize']]);
+  const done = current.options.track('调整卡片文字样式', [['cards', card.id, 'fontFamily'], ['cards', card.id, 'fontSize']]);
   card.fontFamily = result.family;
   card.fontSize = result.size;
   current.update(view);
@@ -804,24 +1027,29 @@ function openResources(point = board.center()) {
   function render() {
     const query = search.value.trim().toLocaleLowerCase();
     const projects = scope.value === 'all' ? state.projects : [activeProject()];
-    const matched = projects.flatMap(project => project.assets.filter(asset => !query ||
-      [asset.name, asset.text, asset.photo?.name, ...Object.values(asset.profile || {}), /^https?:/i.test(asset.url || '') ? asset.url : '']
-        .some(field => field?.toLocaleLowerCase().includes(query))).map(asset => ({ project, asset })));
+    const matched = projects.flatMap(project => project.assets.filter(asset =>
+      (asset.type !== 'workspace' || (project === board.project && asset.parent === (board.scope?.id || null))) &&
+      (!query || [asset.name, asset.text, asset.synopsis, asset.photo?.name, ...Object.values(asset.profile || {}), /^https?:/i.test(asset.url || '') ? asset.url : '']
+        .some(field => field?.toLocaleLowerCase().includes(query)))).map(asset => ({ project, asset })));
     if (!matched.length) list.replaceChildren(empty('search', query ? '没有匹配的资源' : '作品暂无资源', query ? '可以更换关键词或使用网页检索。' : '导入文件、创建文字或添加链接后，会显示在这里。'));
     else list.replaceChildren(...matched.map(({ project, asset }) => el('div', { class: 'result-row' },
       el('div', { class: 'result-icon' }, icon(kindIcon[asset.type] || 'map', 20)), el('div', { class: 'result-info' }, el('strong', {}, asset.name),
         el('span', {}, `${kindLabel[asset.type] || '思维导图'} · ${project.name}`)),
       [asset.url, asset.photo?.url].some(url => url?.startsWith('/workspaces/') || url?.startsWith('/imports/') || url?.startsWith('/linked/')) &&
         button('显示文件', 'folder', () => desktop.reveal(asset.url || asset.photo.url), 'icon-button', true),
-      button('放到画布', 'plus', async event => {
+      button(asset.type === 'workspace' && board.canvas.cards.some(card => card.asset === asset.id) ? '进入' : '放到画布',
+        asset.type === 'workspace' ? 'folder' : 'plus', async event => {
         const action = event.currentTarget;
         const destination = board;
         action.disabled = true;
         try {
           const resource = project.id === destination.project.id ? asset : await trackFileOperation(desktop.copy(project.id, destination.project.id, asset));
-          const target = board.project.id === destination.project.id ? board : destination;
-          target.addAsset(resource, point, '添加资源到画布');
+          const target = board?.canvas === destination.canvas ? board : destination;
+          if (destination.scope && !destination.project.assets.includes(destination.scope)) return;
+          const existing = resource.type === 'workspace' && [...target.cards.values()].find(view => view.asset === resource);
           if (dialog.contains(action)) closeDialog();
+          if (existing) openCard(existing);
+          else target.addAsset(resource, point, '添加资源到画布');
         } catch (error) { toast(error.message, true); }
         finally { action.disabled = false; }
       }))));
@@ -840,7 +1068,7 @@ function comparePrompt() {
   if (selected.length === 2) { openCompare(...selected); return; }
   if (selected.length < 2) { toast('先框选至少两张可对比的卡片'); return; }
   const makeSelect = (label, choice) => el('label', { class: 'field' }, el('span', {}, label),
-    el('select', {}, selected.map(view => el('option', { value: view.card.id, selected: view === choice ? '' : null }, view.asset.name))));
+    el('select', {}, selected.map(view => el('option', { value: view.card.id, selected: view === choice ? '' : null }, cardName(view.asset)))));
   const fields = [makeSelect('左侧内容', selected[0]), makeSelect('右侧内容', selected[1])];
   utility('选择要对比的内容', 'compare', 'compare-picker', el('div', { class: 'compare-fields' }, fields, el('div', { class: 'dialog-actions' },
     button('开始对比', 'compare', () => {
@@ -858,7 +1086,7 @@ function openCompare(left, right) {
     const media = el('div', { class: `compare-media body-${view.asset.type}` });
     applyCardTypography(media, view.card, view.asset);
     cleanup.push(mountContent(media, view.asset, view.card, { compare: true, save, modal, getScale: () => 1 }));
-    return el('section', { class: 'compare-panel' }, el('div', { class: 'utility-label' }, icon(kindIcon[view.asset.type], 16), view.asset.name), media);
+    return el('section', { class: 'compare-panel' }, el('div', { class: 'utility-label' }, icon(kindIcon[view.asset.type], 16), cardName(view.asset)), media);
   });
   utility('并排对比', 'compare', 'compare-dialog', el('div', { class: 'compare-grid' }, panels), [], () => cleanup.forEach(dispose => dispose()));
 }
@@ -869,7 +1097,7 @@ document.addEventListener('pointerdown', event => {
 }, true);
 
 document.addEventListener('keydown', event => {
-  if (event.isComposing) return;
+  if (event.isComposing || event.keyCode === 229) return;
   const inInput = Boolean(event.target.closest?.('input:not([readonly]),textarea:not([readonly]),select,[contenteditable="true"]'));
   const key = event.key.toLowerCase();
   const boundEditor = Boolean(event.target.dataset?.historyField);
@@ -891,10 +1119,36 @@ document.addEventListener('keydown', event => {
     if (contextMenu) hideContext();
     else if (!dialog.open && !focusView && !inInput) board?.select(null);
   }
+  if (!dialog.open && !inInput && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+    if (key === 'x' && !event.repeat && !contextMenu && !projectPicker && board &&
+        !event.target.closest?.('#popups,.theme-panel')) {
+      const current = focusView?.view;
+      const wire = !current && board.canvas.connections.find(item => item.id === board.selectedConnection);
+      const card = current || board.selectedViews()[0];
+      if (wire || card) {
+        event.preventDefault();
+        if (wire) void confirmDeleteConnection(wire);
+        else void confirmDeleteCards(card, Boolean(current));
+        return;
+      }
+    }
+    if (key === 'f' && !focusView && !contextMenu && !projectPicker && board?.focusSelection()) {
+      event.preventDefault();
+      return;
+    }
+  }
   if (dialog.open || focusView) return;
   if (event.ctrlKey && event.shiftKey && key === 'o') { event.preventDefault(); toggleProjects(event); return; }
   if (!board) {
     if (event.ctrlKey && key === 'o' && desktop.connectWorkspace) { event.preventDefault(); trackFileOperation(connectWorkspace()); }
+    return;
+  }
+  if (event.ctrlKey && !event.altKey && !event.shiftKey && key === 'a' && !inInput) {
+    event.preventDefault();
+    hideContext();
+    hideProjects();
+    theme.close();
+    board.selectAll();
     return;
   }
   if (event.ctrlKey && key === 'o') { event.preventDefault(); trackFileOperation(chooseImport(board.center())); }
@@ -902,13 +1156,14 @@ document.addEventListener('keydown', event => {
   if (event.ctrlKey && event.shiftKey && key === 'c' && !inInput) { event.preventDefault(); comparePrompt(); }
   if (event.ctrlKey && event.shiftKey && key === 'g' && !inInput) {
     event.preventDefault();
-    if (!board.project.groups.some(group => board.groupMatchesSelection(group))) editGroup();
+    if (!board.canvas.groups.some(group => board.groupMatchesSelection(group))) editGroup();
   }
   if (key === ' ' && !inInput && !event.target.closest('button,audio,video')) { event.preventDefault(); board.space = true; board.root.classList.add('hand-mode'); }
   if ((key === 'contextmenu' || (event.shiftKey && key === 'f10')) && !inInput) {
     event.preventDefault();
     const { left, top, width, height } = host.getBoundingClientRect();
-    showContext({ clientX: left + width * .44, clientY: top + height * .32 }, board.selectedViews()[0], board.center());
+    const wire = board.canvas.connections.find(item => item.id === board.selectedConnection);
+    showContext({ clientX: left + width * .44, clientY: top + height * .32 }, board.selectedViews()[0], board.center(), null, wire);
     contextMenu?.querySelector('button')?.focus();
   }
 });
@@ -928,5 +1183,9 @@ function stopHand() {
 document.addEventListener('keyup', event => { if (event.key === ' ') stopHand(); });
 window.addEventListener('blur', stopHand);
 window.addEventListener('resize', hideContext);
-mountProject();
-if (activeProject()) save();
+try {
+  mountProject();
+  if (migratedOnStartup) save();
+} finally {
+  finishStartup();
+}

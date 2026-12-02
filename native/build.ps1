@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$stage = Join-Path $root 'release-v114/Folio'
+$stage = Join-Path $root 'release-v122/Folio'
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319'
 $nuget = Join-Path $env:USERPROFILE '.nuget/packages/microsoft.web.webview2'
@@ -10,7 +10,7 @@ $compiler = Get-ChildItem -LiteralPath (Join-Path $dotnet sdk) -Directory | Sort
 $csc = Join-Path $compiler.FullName 'Roslyn/bincore/csc.dll'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$web = Join-Path $root 'web-v114.zip'
+$web = Join-Path $root 'web-v122.zip'
 $app = Join-Path $root 'app'
 $raw = [IO.File]::Open($web,[IO.FileMode]::Create)
 $zip = [IO.Compression.ZipArchive]::new($raw, [IO.Compression.ZipArchiveMode]::Create, $false)
@@ -25,7 +25,7 @@ try {
 } finally { $zip.Dispose() }
 $exe = Join-Path $stage 'Folio.exe'
 $png = [IO.File]::ReadAllBytes((Join-Path $app 'assets/folio.png'))
-$icon = Join-Path $root 'folio-v114.ico'
+$icon = Join-Path $root 'folio-v122.ico'
 $writer = [IO.BinaryWriter]::new([IO.File]::Create($icon))
 try {
   $writer.Write([byte[]](0,0,1,0,1,0,$png[19],$png[23],0,0,1,0,32,0))
